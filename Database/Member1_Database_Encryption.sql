@@ -1,13 +1,8 @@
--- SRMS - Member 1 : Database Design & Encryption
--- Open in SSMS and press F5 (Execute) to run everything.
-
--- 1) Create the database
 USE master;
 GO
 IF DB_ID('SRMS') IS NOT NULL
 BEGIN
-    ALTER DATABASE SRMS SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-    DROP DATABASE SRMS;
+    THROW 50000, 'SRMS already exists. This script will not delete or overwrite it. Back up the database and use a separate migration script for changes.', 1;
 END
 GO
 CREATE DATABASE SRMS;
@@ -23,6 +18,7 @@ CREATE TABLE STUDENT (
     StudentNumberEnc VARBINARY(256) NOT NULL,   -- encrypted
     FullName         NVARCHAR(100)  NOT NULL,
     Email            NVARCHAR(100)  NOT NULL UNIQUE,
+    DOB              DATE           NULL,
     PhoneEnc         VARBINARY(256) NULL,       -- encrypted
     Department       NVARCHAR(50)   NULL,
     Classification   TINYINT NOT NULL DEFAULT 1 CHECK (Classification BETWEEN 0 AND 3)
@@ -54,6 +50,7 @@ CREATE TABLE COURSE (
     CourseCode     NVARCHAR(10)  NOT NULL UNIQUE,
     CourseName     NVARCHAR(100) NOT NULL,
     Description    NVARCHAR(300) NULL,
+    PublicInfo     NVARCHAR(MAX) NULL,
     CreditHours    TINYINT NOT NULL DEFAULT 3 CHECK (CreditHours BETWEEN 1 AND 6),
     InstructorID   INT NULL REFERENCES INSTRUCTOR(InstructorID),
     TA_UserID      INT NULL REFERENCES USERS(UserID),
@@ -65,6 +62,7 @@ CREATE TABLE GRADES (
     StudentID      INT NOT NULL REFERENCES STUDENT(StudentID),
     CourseID       INT NOT NULL REFERENCES COURSE(CourseID),
     GradeEnc       VARBINARY(256) NOT NULL,     -- encrypted
+    DateEntered    DATETIME2(0) NOT NULL CONSTRAINT DF_GRADES_DateEntered DEFAULT SYSUTCDATETIME(),
     IsPublished    BIT NOT NULL DEFAULT 0,
     Classification TINYINT NOT NULL DEFAULT 2 CHECK (Classification BETWEEN 0 AND 3),
     UNIQUE (StudentID, CourseID)
@@ -82,7 +80,8 @@ CREATE TABLE ATTENDANCE (
 GO
 
 -- 3) Encryption keys (AES-256)
-CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'SRMS_Master#Key_2026!';
+-- IMPORTANT: replace this placeholder with a strong secret stored outside source control.
+CREATE MASTER KEY ENCRYPTION BY PASSWORD = '1234';
 CREATE CERTIFICATE SRMS_Cert WITH SUBJECT = 'SRMS Encryption Certificate';
 CREATE SYMMETRIC KEY SRMS_AES_Key WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE SRMS_Cert;
 GO
@@ -91,14 +90,14 @@ GO
 
 CREATE PROCEDURE usp_AddStudent
     @StudentNumber VARCHAR(20), @FullName NVARCHAR(100), @Email NVARCHAR(100),
-    @Phone VARCHAR(20), @Department NVARCHAR(50)
+    @Phone VARCHAR(20), @Department NVARCHAR(50), @DOB DATE = NULL
 WITH EXECUTE AS OWNER
 AS
 BEGIN
     OPEN SYMMETRIC KEY SRMS_AES_Key DECRYPTION BY CERTIFICATE SRMS_Cert;
-    INSERT INTO STUDENT (StudentNumberEnc, FullName, Email, PhoneEnc, Department)
+    INSERT INTO STUDENT (StudentNumberEnc, FullName, Email, PhoneEnc, Department, DOB)
     VALUES (EncryptByKey(Key_GUID('SRMS_AES_Key'), @StudentNumber), @FullName, @Email,
-            EncryptByKey(Key_GUID('SRMS_AES_Key'), @Phone), @Department);
+            EncryptByKey(Key_GUID('SRMS_AES_Key'), @Phone), @Department, @DOB);
     CLOSE SYMMETRIC KEY SRMS_AES_Key;
 END
 GO
@@ -272,7 +271,7 @@ GO
 -- 7) Backup (.bak) - saved in SQL Server's default Backup folder
 USE master;
 GO
-BACKUP DATABASE SRMS TO DISK = 'SRMS.bak' WITH FORMAT, INIT, NAME = 'SRMS Full Backup';
+BACKUP DATABASE SRMS TO DISK = 'SRMS.bak' WITH COPY_ONLY, NAME = 'SRMS Full Backup';
 GO
 -- Shows where SRMS.bak was saved
 SELECT TOP 1 m.physical_device_name AS BackupFile
@@ -285,5 +284,11 @@ GO
 -- Restore on another PC:
 -- RESTORE DATABASE SRMS FROM DISK = 'C:\path\SRMS.bak' WITH REPLACE;
 -- USE SRMS;
--- OPEN MASTER KEY DECRYPTION BY PASSWORD = 'SRMS_Master#Key_2026!';
+-- OPEN MASTER KEY DECRYPTION BY PASSWORD = 'REPLACE_WITH_A_STRONG_UNIQUE_SECRET_BEFORE_EXECUTION';
 -- ALTER MASTER KEY ADD ENCRYPTION BY SERVICE MASTER KEY;
+
+-- SECURITY NOTES:
+-- 1) Passwords are one-way hashed, not reversibly encrypted; this is the appropriate authentication design.
+-- 2) Never commit the master-key password or real test passwords to a public repository.
+-- 3) This script refuses to recreate an existing SRMS database. Schema changes to an existing DB
+--    must be applied as reviewed ALTER TABLE migrations after a verified backup.

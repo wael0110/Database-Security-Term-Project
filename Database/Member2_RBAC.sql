@@ -1,5 +1,7 @@
 -- SRMS - Member 2 : Access Control & Authentication
--- Run AFTER Member1_Database_Encryption.sql (same SQL Server, F5 in SSMS).
+-- Run AFTER the corrected Member1 database script, on a fresh SRMS database.
+-- Attendance: Admin all courses; Instructor/TA assigned courses only.
+-- Role changes synchronize ClearanceLevel: Instructor/TA=2, Student=1, Guest=0.
 
 USE SRMS;
 GO
@@ -92,15 +94,22 @@ BEGIN
 END
 GO
 
----------------- Instructor (own courses only) ----------------
+---------------- Admin and Instructor: grades ----------------
+-- Admin can manage all grades; each Instructor is restricted to assigned courses.
 CREATE OR ALTER PROCEDURE usp_sec_SaveGrade
     @StudentID INT, @CourseID INT, @Grade DECIMAL(5,2), @IsPublished BIT = 0
 AS
 BEGIN
-    IF ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0) = 0
-       OR NOT EXISTS (SELECT 1 FROM COURSE c JOIN USERS u ON u.InstructorID = c.InstructorID
-                      WHERE c.CourseID = @CourseID AND u.Username = USER_NAME())
+    DECLARE @IsAdmin INT = ISNULL(IS_ROLEMEMBER('SRMS_Admin'), 0),
+            @IsInstructor INT = ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0);
+
+    IF @IsAdmin = 0 AND
+       (@IsInstructor = 0 OR NOT EXISTS (
+            SELECT 1 FROM COURSE c
+            JOIN USERS u ON u.InstructorID = c.InstructorID
+            WHERE c.CourseID = @CourseID AND u.Username = USER_NAME()))
         THROW 50003, 'Access denied.', 1;
+
     EXEC usp_SaveGrade @StudentID, @CourseID, @Grade, @IsPublished;
 END
 GO
@@ -108,53 +117,86 @@ GO
 CREATE OR ALTER PROCEDURE usp_sec_GetGrades
 AS
 BEGIN
-    IF ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0) = 0
+    DECLARE @IsAdmin INT = ISNULL(IS_ROLEMEMBER('SRMS_Admin'), 0),
+            @IsInstructor INT = ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0);
+
+    IF @IsAdmin = 0 AND @IsInstructor = 0
         THROW 50003, 'Access denied.', 1;
 
     CREATE TABLE #g (FullName NVARCHAR(100), CourseCode NVARCHAR(10), Grade DECIMAL(5,2), IsPublished BIT);
     INSERT INTO #g EXEC usp_GetGrades;
 
-    SELECT g.*
-    FROM #g g
-    JOIN COURSE c ON c.CourseCode = g.CourseCode
-    JOIN USERS  u ON u.InstructorID = c.InstructorID
-    WHERE u.Username = USER_NAME();
+    IF @IsAdmin = 1
+        SELECT * FROM #g;
+    ELSE
+        SELECT g.*
+        FROM #g g
+        JOIN COURSE c ON c.CourseCode = g.CourseCode
+        JOIN USERS u ON u.InstructorID = c.InstructorID
+        WHERE u.Username = USER_NAME();
 END
 GO
 
----------------- TA and Instructor : attendance ----------------
+---------------- Admin, TA and Instructor : attendance ----------------
 CREATE OR ALTER PROCEDURE usp_sec_SaveAttendance
     @StudentID INT, @CourseID INT, @SessionDate DATE, @Status NVARCHAR(10)
 AS
 BEGIN
-    IF ISNULL(IS_ROLEMEMBER('SRMS_TA'), 0) = 0
-       OR NOT EXISTS (SELECT 1 FROM COURSE c JOIN USERS u ON u.UserID = c.TA_UserID
-                      WHERE c.CourseID = @CourseID AND u.Username = USER_NAME())
+    SET NOCOUNT ON;
+    DECLARE @IsAdmin INT = ISNULL(IS_ROLEMEMBER('SRMS_Admin'), 0),
+            @IsTA INT = ISNULL(IS_ROLEMEMBER('SRMS_TA'), 0),
+            @IsInstructor INT = ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0);
+
+    IF @IsAdmin = 0 AND @IsTA = 0 AND @IsInstructor = 0
         THROW 50003, 'Access denied.', 1;
 
-    UPDATE ATTENDANCE SET Status = @Status
-    WHERE StudentID = @StudentID AND CourseID = @CourseID AND SessionDate = @SessionDate;
+    IF @Status NOT IN ('Present', 'Absent', 'Late')
+        THROW 50007, 'Invalid attendance status.', 1;
 
-    IF @@ROWCOUNT = 0
+    IF NOT EXISTS (SELECT 1 FROM STUDENT WHERE StudentID = @StudentID)
+       OR NOT EXISTS (SELECT 1 FROM COURSE WHERE CourseID = @CourseID)
+        THROW 50008, 'Student or course not found.', 1;
+
+    -- Admin may manage all courses; Instructor/TA only their assigned courses.
+    IF @IsAdmin = 0 AND NOT EXISTS (
+        SELECT 1
+        FROM COURSE c
+        JOIN USERS u ON u.Username = USER_NAME()
+        WHERE c.CourseID = @CourseID
+          AND ((@IsTA = 1 AND c.TA_UserID = u.UserID)
+            OR (@IsInstructor = 1 AND c.InstructorID = u.InstructorID))
+    )
+        THROW 50003, 'Access denied for this course.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM ATTENDANCE
+                   WHERE StudentID = @StudentID AND CourseID = @CourseID
+                     AND SessionDate = @SessionDate)
         INSERT INTO ATTENDANCE (StudentID, CourseID, SessionDate, Status)
         VALUES (@StudentID, @CourseID, @SessionDate, @Status);
+    ELSE
+        UPDATE ATTENDANCE SET Status = @Status
+        WHERE StudentID = @StudentID AND CourseID = @CourseID
+          AND SessionDate = @SessionDate;
 END
 GO
 
 CREATE OR ALTER PROCEDURE usp_sec_GetAttendance
 AS
 BEGIN
-    DECLARE @IsTA INT = ISNULL(IS_ROLEMEMBER('SRMS_TA'), 0),
+    SET NOCOUNT ON;
+    DECLARE @IsAdmin INT = ISNULL(IS_ROLEMEMBER('SRMS_Admin'), 0),
+            @IsTA INT = ISNULL(IS_ROLEMEMBER('SRMS_TA'), 0),
             @IsInstructor INT = ISNULL(IS_ROLEMEMBER('SRMS_Instructor'), 0);
-    IF @IsTA = 0 AND @IsInstructor = 0
+    IF @IsAdmin = 0 AND @IsTA = 0 AND @IsInstructor = 0
         THROW 50003, 'Access denied.', 1;
 
     SELECT a.StudentID, s.FullName, c.CourseCode, a.SessionDate, a.Status
     FROM ATTENDANCE a
     JOIN STUDENT s ON s.StudentID = a.StudentID
-    JOIN COURSE  c ON c.CourseID  = a.CourseID
-    JOIN USERS   u ON u.Username  = USER_NAME()
-    WHERE (@IsTA = 1 AND c.TA_UserID = u.UserID)
+    JOIN COURSE c ON c.CourseID = a.CourseID
+    LEFT JOIN USERS u ON u.Username = USER_NAME()
+    WHERE @IsAdmin = 1
+       OR (@IsTA = 1 AND c.TA_UserID = u.UserID)
        OR (@IsInstructor = 1 AND c.InstructorID = u.InstructorID);
 END
 GO
@@ -281,7 +323,12 @@ BEGIN
         + N'; ALTER ROLE ' + QUOTENAME(N'SRMS_' + @NewRole) + N' ADD MEMBER ' + QUOTENAME(@u) + N';';
 
     BEGIN TRANSACTION;
-        UPDATE USERS SET Role = @NewRole WHERE UserID = @UserID;
+        UPDATE USERS
+        SET Role = @NewRole,
+            ClearanceLevel = CASE @NewRole
+                WHEN 'Instructor' THEN 2 WHEN 'TA' THEN 2
+                WHEN 'Student' THEN 1 WHEN 'Guest' THEN 0 END
+        WHERE UserID = @UserID;
         EXEC (@sql);
     COMMIT;
 END
@@ -333,13 +380,15 @@ GRANT EXECUTE ON usp_sec_AddStudent    TO SRMS_Admin;
 GRANT EXECUTE ON usp_sec_GetStudents   TO SRMS_Admin;
 GRANT EXECUTE ON usp_sec_AddInstructor TO SRMS_Admin;
 
--- Instructor
-GRANT EXECUTE ON usp_sec_SaveGrade     TO SRMS_Instructor;
-GRANT EXECUTE ON usp_sec_GetGrades     TO SRMS_Instructor;
-GRANT EXECUTE ON usp_sec_GetAttendance TO SRMS_Instructor, SRMS_TA;
+-- Grades: Admin all courses; Instructor assigned courses only
+GRANT EXECUTE ON usp_sec_SaveGrade TO SRMS_Admin, SRMS_Instructor;
+GRANT EXECUTE ON usp_sec_GetGrades TO SRMS_Admin, SRMS_Instructor;
+
+-- Attendance
+GRANT EXECUTE ON usp_sec_GetAttendance TO SRMS_Admin, SRMS_Instructor, SRMS_TA;
 
 -- TA
-GRANT EXECUTE ON usp_sec_SaveAttendance TO SRMS_TA;
+GRANT EXECUTE ON usp_sec_SaveAttendance TO SRMS_Admin, SRMS_Instructor, SRMS_TA;
 
 -- Student
 GRANT EXECUTE ON usp_sec_GetMyProfile    TO SRMS_Student;
